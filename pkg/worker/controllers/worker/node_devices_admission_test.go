@@ -215,6 +215,159 @@ func TestNodeDevicesFeasibilityConsumesCardsPerDemand(t *testing.T) {
 		"the logical slice must not reuse the card the exclusive demand already took")
 }
 
+// TestNodeDevicesFeasibilityPacksMembersOntoOneCard pins that a scalar demand is counted in
+// members, not in distinct cards: one card hosts as many of them as its free units allow. The
+// per-card "taken" flag this replaces answered a bin-packing question with bipartite matching — N
+// members need N distinct cards — which is stricter than the allocator it gates: the device
+// plugin's slicedPackingOrder packs slices fullest-first and instance_type.go counts a shared
+// card's owner slots as capacity. A gang-admitted pod group whose members all fit on one card was
+// held in Retry forever, since nothing about the node ever changes to unblock it.
+//
+// The exclusion the flag also expressed is kept by the arithmetic: an exclusive member is charged
+// a whole card, a shared one an owner slot, so neither can share what it took.
+func TestNodeDevicesFeasibilityPacksMembersOntoOneCard(t *testing.T) {
+	const (
+		whole = int32(nodefeature.ResourceMaxUnits)                                     // a clean whole card
+		pct   = int32(nodefeature.ResourceMaxUnits / 100)                               // one percent of a card
+		slot  = int32(nodefeature.ResourceMaxUnits / nodefeature.SharedResourceMaxSize) // one shared owner's units
+	)
+	exclusive := nodefeature.ResourceFamilyExclusive
+	sliced := nodefeature.ResourceFamilySliced
+	shared := nodefeature.ResourceFamilyShared
+
+	cases := []struct {
+		name    string
+		devices []workercore.Devices
+		demands []familyDemand
+		want    kueue.CheckState
+	}{
+		{
+			// The disaggregation case: two members of one pod group, 40% + 45% = 85% of the one
+			// idle card. Matching held it forever — sortDemands checks the 45% member first and it
+			// took the only card, leaving the 40% one with none.
+			name:    "two unequal slices of one pod group share one idle card",
+			devices: []workercore.Devices{devicesWithRemaining(whole)},
+			demands: []familyDemand{
+				{family: sliced, cards: 1, unitsPerCard: 40 * pct},
+				{family: sliced, cards: 1, unitsPerCard: 45 * pct},
+			},
+			want: kueue.CheckStateReady,
+		},
+		{
+			// Same shape, so the two members arrive as one demand of two cards: the members of a
+			// single demand share a card too, not just members of separate ones.
+			name:    "two equal slices of one demand share one idle card",
+			devices: []workercore.Devices{devicesWithRemaining(whole)},
+			demands: []familyDemand{{family: sliced, cards: 2, unitsPerCard: 45 * pct}},
+			want:    kueue.CheckStateReady,
+		},
+		{
+			// Packing is not permission: 120% of a card is a genuine shortage.
+			name:    "two 60% slices do not fit one card",
+			devices: []workercore.Devices{devicesWithRemaining(whole)},
+			demands: []familyDemand{{family: sliced, cards: 2, unitsPerCard: 60 * pct}},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			name:    "two 60% slices as separate demands do not fit one card either",
+			devices: []workercore.Devices{devicesWithRemaining(whole)},
+			demands: []familyDemand{
+				{family: sliced, cards: 1, unitsPerCard: 60 * pct},
+				{family: sliced, cards: 1, unitsPerCard: 61 * pct},
+			},
+			want: kueue.CheckStateRetry,
+		},
+		{
+			// Two per card, so the third member goes on the second card. Matching saw two cards,
+			// three members, and held — the multi-card face of the same bug.
+			name:    "three 45% members pack onto two cards",
+			devices: []workercore.Devices{devicesWithRemaining(whole, whole)},
+			demands: []familyDemand{{family: sliced, cards: 3, unitsPerCard: 45 * pct}},
+			want:    kueue.CheckStateReady,
+		},
+		{
+			name:    "a fifth 45% member does not fit two cards",
+			devices: []workercore.Devices{devicesWithRemaining(whole, whole)},
+			demands: []familyDemand{{family: sliced, cards: 5, unitsPerCard: 45 * pct}},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			// A shared card is owned by up to SharedResourceMaxSize holders at an owner slot each,
+			// which is exactly the capacity the InstanceType publishes for it.
+			name:    "shared members fill a card's free owner slots",
+			devices: []workercore.Devices{devicesWithRemaining(3 * slot)},
+			demands: []familyDemand{{family: shared, cards: 3}},
+			want:    kueue.CheckStateReady,
+		},
+		{
+			name:    "one shared member more than the free owner slots is held",
+			devices: []workercore.Devices{devicesWithRemaining(3 * slot)},
+			demands: []familyDemand{{family: shared, cards: 4}},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			// An exclusive member is charged the whole card, so the 40% slice — checked first,
+			// since sortDemands orders by descending per-card units and an exclusive demand
+			// carries none — leaves it nowhere to go. The one card cannot serve both.
+			name:    "a whole-card member does not share the card a slice took",
+			devices: []workercore.Devices{devicesWithRemaining(whole)},
+			demands: []familyDemand{
+				{family: exclusive, cards: 1},
+				{family: sliced, cards: 1, unitsPerCard: 40 * pct},
+			},
+			want: kueue.CheckStateRetry,
+		},
+		{
+			name:    "two exclusive members never share a card",
+			devices: []workercore.Devices{devicesWithRemaining(whole)},
+			demands: []familyDemand{{family: exclusive, cards: 2}},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			// A slice the Pod webhook never shaped carries no per-card budget, so nothing can say
+			// how many share a card: it takes one alone, as it did before packing. A test that
+			// hangs here is the packing loop failing to terminate on a zero budget.
+			name:    "an unshaped slice still takes a card alone",
+			devices: []workercore.Devices{devicesWithRemaining(whole, whole)},
+			demands: []familyDemand{{family: sliced, cards: 2}},
+			want:    kueue.CheckStateReady,
+		},
+		{
+			name:    "more unshaped slices than cards is held",
+			devices: []workercore.Devices{devicesWithRemaining(whole, whole)},
+			demands: []familyDemand{{family: sliced, cards: 3}},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			// The one case the units counter could get wrong where the flag it replaced could
+			// not: an unshaped slice is charged the card's whole remainder, so on a card an
+			// exclusive member already took that charge is zero. Without a free-units guard the
+			// exhausted card would still report room for one, and the two would be admitted onto
+			// the same card. One card, one exclusive member, one unshaped slice -> Retry.
+			name:    "an unshaped slice does not share the card an exclusive member took",
+			devices: []workercore.Devices{devicesWithRemaining(whole)},
+			demands: []familyDemand{{family: exclusive, cards: 1}, {family: sliced, cards: 1}},
+			want:    kueue.CheckStateRetry,
+		},
+		{
+			// The same two on two cards is genuinely feasible, so the guard must not be a blanket
+			// refusal.
+			name:    "an unshaped slice fits beside an exclusive member on a second card",
+			devices: []workercore.Devices{devicesWithRemaining(whole, whole)},
+			demands: []familyDemand{{family: exclusive, cards: 1}, {family: sliced, cards: 1}},
+			want:    kueue.CheckStateReady,
+		},
+	}
+
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			got, _ := nodeDevicesFeasibility(c.devices, c.demands)
+			assert.Equal(t, c.want, got)
+		})
+	}
+}
+
 // physicalCard describes one partitioned card for a feasibility fixture: its allocation Mode,
 // its scalar remaining units, its RemainingProfiles ledger (profile → free instance count), and
 // whether its capability carries cached Placements (the ledger-ready signal).

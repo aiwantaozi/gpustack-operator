@@ -49,9 +49,10 @@ const (
 // familyDemand is one correlated accelerator demand a Workload places on its assigned
 // pool: the family, the cards it needs, the units one card must still have free to host a
 // single one of them, and — for a partition request — the profile it anchors on (empty
-// otherwise). For the three card-bound families each card is a distinct physical card; for
-// the partition family a card is one instance, since a partition request is one card per
-// Pod, and several of them can share a card.
+// otherwise). The count is a member count in every family, and several members can share one
+// physical card: a scalar member up to the card's free units (a whole card for exclusive, an
+// owner slot for shared, the requested fraction for a logical slice), a partition member up to
+// the card's free placements, since a partition request is one card per Pod.
 //
 // The three quantities are read from the SAME podset. Pairing a per-card demand taken as a
 // maximum over every podset with a card count summed over every podset would gate a small
@@ -239,7 +240,7 @@ func clampInt32(v int64) int32 {
 }
 
 // unitsPerCardFor returns the allocatable units one card must still have free to host a
-// single card of a scalar demand: a whole card for exclusive, one owner's share for shared,
+// single MEMBER of a scalar demand: a whole card for exclusive, one owner's share for shared,
 // and the requested per-card units for a logical slice. A logical slice the Pod webhook did
 // not shape carries no budget, so any card with room fits.
 func unitsPerCardFor(d familyDemand) int32 {
@@ -315,12 +316,19 @@ func (c cardLedger) servesFamily(family nodefeature.ResourceFamily) bool {
 }
 
 // cardBudget records what a Workload's already-checked demands claimed from one card, so a
-// later demand cannot spend the same room twice. A scalar demand takes the whole card; a
-// partition demand takes one of the several placements a card may host. The two never
-// contend for the same card — the populations are disjoint by capability — so a single
-// budget per card is enough.
+// later demand cannot spend the same room twice. A scalar demand takes the units each of its
+// members needs; a partition demand takes one of the several placements a card may host. The
+// two never contend for the same card — the populations are disjoint by capability — so a
+// single budget per card is enough.
 type cardBudget struct {
-	whole      bool
+	// claimed is the units this Workload already spent on the card, subtracted from the card's
+	// Remaining before the next member is measured against it. A counter rather than a "taken"
+	// flag: a logical slice asks for a FRACTION of a card, so one card legitimately hosts
+	// several members, and a flag would demand a distinct card per member — turning a
+	// bin-packing question into bipartite matching and holding a pod group the node has room
+	// for in Retry forever. An exclusive member is charged a whole card, so the counter still
+	// takes the card alone exactly as the flag did.
+	claimed    int32
 	placements int32
 }
 
@@ -356,21 +364,57 @@ func nodeDevicesFeasibility(devices []workercore.Devices, demands []familyDemand
 // fitScalarDemand gates an exclusive/shared/logical-slice demand on the scalar per-card
 // remaining ledger, which seeds every card at ResourceMaxUnits and subtracts each pod's
 // allocation, so a card carrying any allocation has Remaining below a whole card and never
-// satisfies an exclusive demand. Its cards count is a card count: each of them needs its
-// own card. Ready once enough cards of the family's population fit, otherwise Retry.
+// satisfies an exclusive demand. Its cards count is a MEMBER count, and one card hosts as many
+// members as its free units allow: an exclusive member's units are a whole card and a shared
+// one's an owner slot, but a logical slice asks for a fraction, so a 40% and a 45% member
+// belong on the SAME card — which is what the device plugin's fullest-first slicedPackingOrder
+// does with them, and what instance_type.go counts as capacity. Requiring a distinct card per
+// member is stricter than the allocator it gates: a gang-admitted pod group of N slices would
+// sit in Retry forever on a node with room for them all. Ready once enough members fit,
+// otherwise Retry.
 func fitScalarDemand(cards []cardLedger, budgets []cardBudget, d familyDemand) (kueue.CheckState, string) {
 	units := unitsPerCardFor(d)
 	var fit int32
 	for i := range cards {
-		if budgets[i].whole || !cards[i].servesFamily(d.family) || cards[i].remaining < units {
+		if !cards[i].servesFamily(d.family) {
 			continue
 		}
-		budgets[i].whole = true
-		if fit++; fit >= d.cards {
+		hosts, charge := cardHosts(cards[i].remaining-budgets[i].claimed, units)
+		if hosts <= 0 {
+			continue
+		}
+		take := min(hosts, d.cards-fit)
+		budgets[i].claimed += take * charge
+		if fit += take; fit >= d.cards {
 			return kueue.CheckStateReady, verdictMessage(kueue.CheckStateReady)
 		}
 	}
 	return kueue.CheckStateRetry, verdictMessage(kueue.CheckStateRetry)
+}
+
+// cardHosts reports how many members each needing units a card with free units can still take,
+// and what one of them is charged against the card's budget. Both are exact integer counts of
+// the global denominator D, the unit every ledger is kept in, so packing never drifts.
+//
+// A demand carrying no per-card budget divides into no count at all — units is non-positive only
+// for a logical slice the Pod webhook did not shape, and the webhook always shapes one while
+// validation rejects a slice it cannot, so this is rollout skew rather than a shape a client can
+// ask for. Such a member takes a card alone and is charged the card's whole remainder, which
+// matches the pre-packing answer that any card with room fits it.
+//
+// A card with nothing free hosts nothing, whatever the units are. That needs saying explicitly
+// for the unshaped case: charging the remainder of an exhausted card charges zero, so without
+// this an exclusive demand that had already taken the card whole would leave it still reporting
+// one host, and the two members would be admitted onto the same card. The flag this counter
+// replaced excluded that by construction.
+func cardHosts(free, units int32) (hosts, charge int32) {
+	if free <= 0 {
+		return 0, 0
+	}
+	if units <= 0 {
+		return 1, free
+	}
+	return free / units, units
 }
 
 // fitPartitionDemand gates a partition demand on the per-card placement-aware ledger: a
